@@ -10,6 +10,8 @@
 #include <string>
 #include <vector>
 #include <algorithm>
+#include <cmath>
+#include <cstdlib>
 #include <cstdio>
 #include <dirent.h>
 #include <sys/stat.h>
@@ -109,6 +111,28 @@ static void runJs(const std::string&) { add("Bản này chưa có JavaScript (bu
 static SDL_Renderer* ren;
 static TTF_Font* font;
 static void box(SDL_Rect r, int R, int G, int B) { SDL_SetRenderDrawColor(ren, R, G, B, 255); SDL_RenderFillRect(ren, &r); }
+static void round_(SDL_Rect r, int rad, int R, int G, int B) {          // ô bo góc
+    SDL_SetRenderDrawColor(ren, R, G, B, 255);
+    rad = SDL_max(0, SDL_min(rad, SDL_min(r.w, r.h) / 2));
+    for (int i = 0; i < rad; ++i) {
+        const int d = rad - i, in = rad - (int)std::sqrt((double)(rad * rad - d * d));
+        SDL_Rect a{r.x + in, r.y + i, r.w - 2 * in, 1}, b{r.x + in, r.y + r.h - 1 - i, r.w - 2 * in, 1};
+        SDL_RenderFillRect(ren, &a);
+        SDL_RenderFillRect(ren, &b);
+    }
+    SDL_Rect m{r.x, r.y + rad, r.w, r.h - 2 * rad};
+    SDL_RenderFillRect(ren, &m);
+}
+// biểu tượng: 0 menu, 1 thêm, 2 build, 3 dừng, 4 dán, 5 xóa
+static void icon(int k, int cx, int cy, int u) {
+    auto f = [&](int x, int y, int w, int h) { box({cx + x * u / 10, cy + y * u / 10, SDL_max(2, w * u / 10), SDL_max(2, h * u / 10)}, 235, 238, 245); };
+    if (k == 0) for (int i = -1; i <= 1; ++i) f(-8, i * 6 - 1, 16, 3);
+    if (k == 1) { f(-8, -2, 16, 4); f(-2, -8, 4, 16); }
+    if (k == 2) for (int i = -8; i < 8; ++i) f(-5, i, 14 - 14 * (i < 0 ? -i : i) / 8, 1);
+    if (k == 3) f(-6, -6, 12, 12);
+    if (k == 4) { f(-7, -7, 3, 16); f(4, -7, 3, 16); f(-7, 6, 14, 3); f(-4, -9, 8, 4); }
+    if (k == 5) { f(-8, -6, 16, 3); f(-3, -9, 6, 3); f(-6, -2, 3, 11); f(3, -2, 3, 11); f(-6, 7, 12, 3); }
+}
 static void text(const std::string& s, int x, int y) {
     if (s.empty()) return;
     SDL_Surface* f = TTF_RenderUTF8_Blended(font, s.c_str(), {230, 230, 230, 255});
@@ -120,8 +144,8 @@ static void text(const std::string& s, int x, int y) {
     SDL_FreeSurface(f);
 }
 // vẽ nhiều dòng, tự xuống dòng; tail = luôn thấy đoạn cuối
-static void area(const std::string& s, SDL_Rect r, bool tail) {
-    box(r, 30, 30, 34);
+static void area(const std::string& s, SDL_Rect r, int& scroll) {      // scroll: kéo lên xem đoạn trước
+    round_(r, 18, 30, 32, 40);
     int cw = 10, ch = TTF_FontLineSkip(font);
     TTF_SizeText(font, "M", &cw, nullptr);
     const int cols = SDL_max(1, (r.w - 20) / SDL_max(1, cw)), rows = SDL_max(1, (r.h - 16) / ch);
@@ -132,7 +156,9 @@ static void area(const std::string& s, SDL_Rect r, bool tail) {
         if ((c & 0xC0) != 0x80 && n++ >= cols) { lines.push_back(""); n = 1; }
         lines.back() += (char)c;
     }
-    const int first = tail ? SDL_max(0, (int)lines.size() - rows) : 0;
+    const int extra = SDL_max(0, (int)lines.size() - rows);
+    scroll = SDL_max(0, SDL_min(scroll, extra * ch));
+    const int first = extra - scroll / ch;
     for (int i = first; i < (int)lines.size() && i - first < rows; ++i) text(lines[i], r.x + 10, r.y + 8 + (i - first) * ch);
 }
 
@@ -261,8 +287,9 @@ int main(int, char**) {
     bool ask = false, browse = false, serving = false;
     std::string addr, bdir = "/storage/emulated/0/";
     std::vector<std::pair<bool, std::string>> ents;          // (là thư mục, tên)
-    int page = 0;
-    const int bh = size * 5 / 2, top = size * 2, tabY = top + bh + 6, bodyY = tabY + bh + 6;
+    int listScroll = 0, codeScroll = 0, outScroll = 0, px = 0, py0 = 0, lastY = 0;
+    bool drag = false, confirm = false;
+    const int bh = size * 7 / 2, top = size * 2, tabY = top + bh + 6, bodyY = tabY + bh + 6;
     auto open = [&](const std::string& n) {
         if (!cur.empty()) writeFile(cur, code);
         cur = n;
@@ -273,7 +300,7 @@ int main(int, char**) {
     };
     auto scan = [&]() {
         ents.clear();
-        page = 0;
+        listScroll = 0;
         if (DIR* d = opendir(bdir.c_str())) {
             while (dirent* x = readdir(d)) {
                 if (x->d_name[0] == '.') continue;
@@ -308,12 +335,24 @@ int main(int, char**) {
             if (gOut.size() > 12000) gOut.erase(0, gOut.size() - 8000);
         }
         if (ask && py("hasPerm") == "1") { ask = false; browse = true; scan(); }
-        const int shown = SDL_max(1, (H - top) / bh - 3);     // số file mỗi trang
+        const int listY = top + bh + 10;
+        const int outY = bodyY + (H - bodyY) / 2;
         std::string& target = (naming || running) ? typed : code;
         if (!got) {}
         else if (e.type == SDL_QUIT) run = false;
         else if (e.type == SDL_APP_WILLENTERBACKGROUND) writeFile(cur, code);
-        else if (e.type == SDL_TEXTINPUT) { if (!cur.empty() || naming || running) target += e.text.text; }
+        else if (e.type == SDL_TEXTINPUT) { if (!cur.empty() || naming || running) target += e.text.text; codeScroll = outScroll = 0; }
+        else if (e.type == SDL_MOUSEBUTTONDOWN) { px = e.button.x; py0 = lastY = e.button.y; drag = false; }
+        else if (e.type == SDL_MOUSEMOTION && e.motion.state) {
+            const int y = e.motion.y, dy = y - lastY;
+            if (!drag && std::abs(y - py0) > size / 2) drag = true;
+            if (drag) {
+                if (browse || (tree && px < W * 7 / 10)) listScroll -= dy;
+                else if (py0 >= outY) outScroll += dy;
+                else if (py0 >= bodyY) codeScroll += dy;
+                lastY = y;
+            }
+        }
         else if (e.type == SDL_KEYDOWN) {
             if (e.key.keysym.sym == SDLK_RETURN) {
                 if (naming) {
@@ -332,22 +371,31 @@ int main(int, char**) {
                 while (!target.empty() && (target.back() & 0xC0) == 0x80) target.pop_back();
                 if (!target.empty()) target.pop_back();
             }
-        } else if (e.type == SDL_MOUSEBUTTONDOWN) {
+        } else if (e.type == SDL_MOUSEBUTTONUP && !drag) {
             const int x = e.button.x, y = e.button.y;
             if (ask) {
                 if (y >= H / 2 && y < H / 2 + bh) {
                     if (x < W / 2) py("askPerm");
                     else ask = false;
                 }
+            } else if (confirm) {
+                if (y >= H / 2 && y < H / 2 + bh) {
+                    if (x < W / 2 && !cur.empty()) {
+                        remove((gDir + cur).c_str());
+                        tabs.erase(std::remove(tabs.begin(), tabs.end(), cur), tabs.end());
+                        files = listFiles();
+                        cur.clear();
+                        code.clear();
+                        if (!files.empty()) open(files[0]);
+                    }
+                    confirm = false;
+                }
             } else if (browse) {
-                const int row = y < top ? -1 : (y - top) / bh;
-                if (row == 0) browse = false;
-                else if (row == 1 && bdir != "/storage/emulated/0/") {
-                    bdir.erase(bdir.rfind('/', bdir.size() - 2) + 1);
-                    scan();
-                } else if (row == 2) page = (page + 1) * shown < (int)ents.size() ? page + 1 : 0;
-                else if (row >= 3 && row - 3 < shown) {
-                    const int i = page * shown + row - 3;
+                if (y >= top && y < top + bh) {
+                    if (x < W / 2) browse = false;
+                    else if (bdir != "/storage/emulated/0/") { bdir.erase(bdir.rfind('/', bdir.size() - 2) + 1); scan(); }
+                } else if (y >= listY) {
+                    const int i = (y - listY + listScroll) / bh;
                     if (i < (int)ents.size()) {
                         if (ents[i].first) { bdir += ents[i].second + "/"; scan(); }
                         else { importFile(ents[i].second); browse = false; }
@@ -355,7 +403,7 @@ int main(int, char**) {
                 }
             } else if (y >= top && y < top + bh) {
                 const int b = x * 5 / W;
-                if (b == 0) { tree = !tree; if (tree) SDL_StopTextInput(); }
+                if (b == 0) { tree = !tree; listScroll = 0; if (tree) SDL_StopTextInput(); }
                 if (b == 1) {                                   // thêm file từ máy
                     tree = false;
                     naming = false;
@@ -387,20 +435,9 @@ int main(int, char**) {
                     char* c = SDL_GetClipboardText();
                     if (c) { code += c; SDL_free(c); }
                 }
-                if (b == 4 && !cur.empty() && !running) {           // xóa file đang mở (bấm 2 lần)
-                    static Uint32 last = 0;
-                    if (SDL_GetTicks() - last < 1500) {
-                        remove((gDir + cur).c_str());
-                        tabs.erase(std::remove(tabs.begin(), tabs.end(), cur), tabs.end());
-                        files = listFiles();
-                        cur.clear();
-                        code.clear();
-                        if (!files.empty()) open(files[0]);
-                    } else gOut = "Bấm Xóa lần nữa để xóa " + cur;
-                    last = SDL_GetTicks();
-                }
-            } else if (tree && x < W * 3 / 5 && y >= tabY) {
-                const int i = (y - tabY) / bh - 1;            // dòng đầu là nút thêm file
+                if (b == 4 && !cur.empty() && !running) { confirm = true; SDL_StopTextInput(); }
+            } else if (tree && x < W * 7 / 10 && y >= tabY) {
+                const int i = (y - tabY + listScroll) / bh - 1;            // dòng đầu là nút thêm file
                 if (i < 0) {                                   // tạo file mới
                     tree = false;
                     naming = true;
@@ -423,44 +460,68 @@ int main(int, char**) {
         if (ses != savedSes) { writeFile(".session", ses); savedSes = ses; }
         SDL_SetRenderDrawColor(ren, 16, 16, 18, 255);
         SDL_RenderClear(ren);
-        const char* name[5] = {"Cây", "Thêm", running || serving ? "Dừng" : "Build", "Dán", "Xóa"};
+        const bool stop = running || serving;
+        const char* name[5] = {"File", "Thêm", stop ? "Dừng" : "Build", "Dán", "Xóa"};
+        const int gap = size / 3, rad = size * 2 / 3;
         for (int i = 0; i < 5; ++i) {
-            box({i * W / 5 + 3, top, W / 5 - 6, bh}, 50, 80, 140);
-            text(name[i], i * W / 5 + size / 2 + 6, top + size * 3 / 4);
+            SDL_Rect r{i * W / 5 + gap, top, W / 5 - 2 * gap, bh};
+            if (i == 2) round_(r, rad, stop ? 205 : 30, stop ? 70 : 160, stop ? 70 : 100);
+            else if (i == 4) round_(r, rad, 90, 44, 52);
+            else round_(r, rad, 46, 52, 70);
+            icon(i == 2 ? (stop ? 3 : 2) : i == 3 ? 4 : i == 4 ? 5 : i, r.x + r.w / 2, r.y + bh * 2 / 7, size * 3 / 4);
+            int tw = 0;
+            TTF_SizeUTF8(font, name[i], &tw, nullptr);
+            text(name[i], r.x + (r.w - tw) / 2, r.y + bh - size * 3 / 2);
         }
         for (int i = 0; i < (int)tabs.size(); ++i) {
-            box({i * W / 3 + 2, tabY, W / 3 - 4, bh}, tabs[i] == cur ? 70 : 34, tabs[i] == cur ? 74 : 36, tabs[i] == cur ? 90 : 44);
-            text(tabs[i].substr(0, 12), i * W / 3 + 12, tabY + size * 3 / 4);
+            const bool on = tabs[i] == cur;
+            round_({i * W / 3 + 4, tabY, W / 3 - 8, bh * 4 / 5}, rad / 2, on ? 62 : 30, on ? 72 : 32, on ? 104 : 40);
+            text(tabs[i].substr(0, 11), i * W / 3 + 16, tabY + size / 2);
+            if (on) box({i * W / 3 + 16, tabY + bh * 4 / 5 - 6, W / 3 - 32, 4}, 90, 160, 255);
         }
-        const int h = (H - bodyY) / 2;
-        area(naming ? "Tên file mới (vd: bot.py), bấm Enter:\n" + typed + "_" : code + (running ? "" : "_"), {0, bodyY, W, h - 8}, true);
-        area((serving ? "Địa chỉ: " + addr + "\n" : "") + gOut + (running ? typed + "_" : ""), {0, bodyY + h, W, h}, true);
+        area(naming ? "Tên file mới (vd: bot.py), bấm Enter:\n" + typed + "_" : code + (running ? "" : "_"), {6, bodyY, W - 12, outY - bodyY - 8}, codeScroll);
+        area((serving ? "Địa chỉ: " + addr + "\n" : "") + gOut + (running ? typed + "_" : ""), {6, outY, W - 12, H - outY - 6}, outScroll);
+        // danh sách cuộn được, dùng chung cho cây file và chọn file
+        auto list = [&](int y0, int width, const std::vector<std::string>& rows, int marked) {
+            const int extra = SDL_max(0, (int)rows.size() * bh - (H - y0));
+            listScroll = SDL_max(0, SDL_min(listScroll, extra));
+            SDL_Rect clip{0, y0, width, H - y0};
+            SDL_RenderSetClipRect(ren, &clip);
+            for (int i = 0; i < (int)rows.size(); ++i) {
+                const int y = y0 + i * bh - listScroll;
+                if (y + bh < y0 || y > H) continue;
+                round_({8, y + 4, width - 16, bh - 8}, rad / 2, i == marked ? 62 : 38, i == marked ? 72 : 42, i == marked ? 104 : 54);
+                text(rows[i], 24, y + bh / 2 - size / 2);
+            }
+            SDL_RenderSetClipRect(ren, nullptr);
+        };
         if (tree) {
-            box({0, tabY, W * 3 / 5, H - tabY}, 24, 26, 34);
-            box({6, tabY + 4, W * 3 / 5 - 12, bh - 8}, 50, 80, 140);
-            text("+ Tạo file mới", 16, tabY + size * 3 / 4);
-            for (int i = 0; i < (int)files.size(); ++i)
-                text((files[i] == cur ? "> " : "  ") + files[i], 10, tabY + (i + 1) * bh + size * 3 / 4);
+            box({0, tabY, W * 7 / 10, H - tabY}, 22, 24, 32);
+            std::vector<std::string> rows{"+  Tạo file mới"};
+            int marked = -1;
+            for (const auto& f : files) { if (f == cur) marked = (int)rows.size(); rows.push_back(f); }
+            list(tabY, W * 7 / 10, rows, marked);
         }
         if (browse) {
-            box({0, 0, W, H}, 20, 22, 30);
-            text(bdir.substr(bdir.size() > 30 ? bdir.size() - 30 : 0), 10, size / 2);
-            const char* head3[3] = {"[ Đóng ]", "[ Lên 1 cấp ]", "[ Trang sau ]"};
-            for (int i = 0; i < 3; ++i) text(head3[i], 16, top + i * bh + size * 3 / 4);
-            for (int i = 0; i < shown && page * shown + i < (int)ents.size(); ++i) {
-                const auto& it = ents[page * shown + i];
-                text((it.first ? "> " : "  ") + it.second + (it.first ? "/" : ""), 16, top + (i + 3) * bh + size * 3 / 4);
-            }
+            box({0, 0, W, H}, 18, 20, 28);
+            text(bdir.substr(bdir.size() > 30 ? bdir.size() - 30 : 0), 16, size / 2);
+            round_({gap, top, W / 2 - 2 * gap, bh}, rad, 90, 44, 52);
+            round_({W / 2 + gap, top, W / 2 - 2 * gap, bh}, rad, 46, 52, 70);
+            text("Đóng", gap + 24, top + bh / 2 - size / 2);
+            text("Lên 1 cấp", W / 2 + gap + 24, top + bh / 2 - size / 2);
+            std::vector<std::string> rows;
+            for (const auto& it : ents) rows.push_back(it.first ? "> " + it.second + "/" : "  " + it.second);
+            list(listY, W, rows, -1);
         }
-        if (ask) {
-            box({W / 20, H / 2 - size * 7, W * 9 / 10, size * 7 + bh + 12}, 40, 44, 58);
-            text("Cần quyền đọc file", W / 10, H / 2 - size * 6);
-            text("để nhập file từ máy.", W / 10, H / 2 - size * 4);
-            text("Hiện tại: CHƯA có quyền", W / 10, H / 2 - size * 2);
-            box({W / 10, H / 2, W * 2 / 5 - 8, bh}, 40, 140, 90);
-            box({W / 2 + 8, H / 2, W * 2 / 5 - 8, bh}, 90, 60, 60);
-            text("Cấp quyền", W / 10 + 12, H / 2 + size * 3 / 4);
-            text("Để sau", W / 2 + 20, H / 2 + size * 3 / 4);
+        if (ask || confirm) {
+            round_({W / 20, H / 2 - size * 7, W * 9 / 10, size * 7 + bh + 16}, rad, 44, 49, 66);
+            text(ask ? "Cần quyền đọc file" : "Xóa file này?", W / 10, H / 2 - size * 6);
+            text(ask ? "để nhập file từ máy." : cur, W / 10, H / 2 - size * 4);
+            text(ask ? "Hiện tại: CHƯA có quyền" : "Xóa rồi không lấy lại được.", W / 10, H / 2 - size * 2);
+            round_({W / 10, H / 2, W * 2 / 5 - 12, bh}, rad, ask ? 30 : 205, ask ? 160 : 70, ask ? 100 : 70);
+            round_({W / 2 + 12, H / 2, W * 2 / 5 - 12, bh}, rad, 70, 76, 96);
+            text(ask ? "Cấp quyền" : "Xóa", W / 10 + 24, H / 2 + bh / 2 - size / 2);
+            text(ask ? "Để sau" : "Giữ lại", W / 2 + 36, H / 2 + bh / 2 - size / 2);
         }
         SDL_RenderPresent(ren);
     }
