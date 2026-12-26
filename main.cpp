@@ -147,7 +147,11 @@ static std::string readFile(const std::string& name) {
     return s;
 }
 static void writeFile(const std::string& name, const std::string& s) {
-    if (FILE* f = fopen((gDir + name).c_str(), "wb")) { fwrite(s.data(), 1, s.size(), f); fclose(f); }
+    const std::string tmp = gDir + ".tmp";
+    if (FILE* f = fopen(tmp.c_str(), "wb")) {
+        const bool ok = fwrite(s.data(), 1, s.size(), f) == s.size();
+        if (fclose(f) == 0 && ok) rename(tmp.c_str(), (gDir + name).c_str());
+    }
 }
 static std::vector<std::string> listFiles() {
     std::vector<std::string> v;
@@ -235,6 +239,24 @@ int main(int, char**) {
     }
     std::vector<std::string> files = listFiles(), tabs{"main.py"};
     std::string cur = "main.py", code = readFile(cur), typed;
+    // mở lại đúng file và tab lần trước
+    {
+        const std::string ses = readFile(".session");
+        std::vector<std::string> keep;
+        for (size_t a = 0, b; (b = ses.find('\n', a)) != std::string::npos; a = b + 1) {
+            const std::string n = ses.substr(a, b - a);
+            if (std::find(files.begin(), files.end(), n) != files.end()) keep.push_back(n);
+        }
+        if (!keep.empty()) {                          // dòng đầu = file đang mở
+            cur = keep[0];
+            tabs.assign(keep.begin() + (keep.size() > 1 ? 1 : 0), keep.end());
+        } else if (!files.empty() && std::find(files.begin(), files.end(), cur) == files.end()) {
+            cur = files[0];
+            tabs = {cur};
+        }
+        code = readFile(cur);
+    }
+    std::string savedName = cur, savedCode = code, savedSes;
     bool tree = false, naming = false, running = false, run = true;
     bool ask = false, browse = false, serving = false;
     std::string addr, bdir = "/storage/emulated/0/";
@@ -334,7 +356,13 @@ int main(int, char**) {
             } else if (y >= top && y < top + bh) {
                 const int b = x * 5 / W;
                 if (b == 0) { tree = !tree; if (tree) SDL_StopTextInput(); }
-                if (b == 1) { naming = true; tree = false; typed.clear(); SDL_StartTextInput(); }
+                if (b == 1) {                                   // thêm file từ máy
+                    tree = false;
+                    naming = false;
+                    SDL_StopTextInput();
+                    if (py("hasPerm") == "1") { browse = true; scan(); }
+                    else ask = true;
+                }
                 if (b == 2 && (running || serving)) {
                     py("stop");
                     py("unserve");
@@ -373,20 +401,29 @@ int main(int, char**) {
                 }
             } else if (tree && x < W * 3 / 5 && y >= tabY) {
                 const int i = (y - tabY) / bh - 1;            // dòng đầu là nút thêm file
-                if (i < 0 && !running) {
+                if (i < 0) {                                   // tạo file mới
                     tree = false;
-                    SDL_StopTextInput();
-                    if (py("hasPerm") == "1") { browse = true; scan(); }
-                    else ask = true;
+                    naming = true;
+                    typed.clear();
+                    SDL_StartTextInput();
                 } else if (i >= 0 && i < (int)files.size() && !running) open(files[i]);
             } else if (y >= tabY && y < tabY + bh && !tabs.empty()) {
                 const int i = x * 3 / W;
                 if (i < (int)tabs.size() && !running) open(tabs[i]);
             } else { tree = false; SDL_StartTextInput(); }
         }
+        // tự lưu mỗi khi có thay đổi
+        if (!cur.empty() && (cur != savedName || code != savedCode)) {
+            writeFile(cur, code);
+            savedName = cur;
+            savedCode = code;
+        }
+        std::string ses = cur + "\n";
+        for (const auto& t : tabs) ses += t + "\n";
+        if (ses != savedSes) { writeFile(".session", ses); savedSes = ses; }
         SDL_SetRenderDrawColor(ren, 16, 16, 18, 255);
         SDL_RenderClear(ren);
-        const char* name[5] = {"Cây", "+File", running || serving ? "Dừng" : "Build", "Dán", "Xóa"};
+        const char* name[5] = {"Cây", "Thêm", running || serving ? "Dừng" : "Build", "Dán", "Xóa"};
         for (int i = 0; i < 5; ++i) {
             box({i * W / 5 + 3, top, W / 5 - 6, bh}, 50, 80, 140);
             text(name[i], i * W / 5 + size / 2 + 6, top + size * 3 / 4);
@@ -401,7 +438,7 @@ int main(int, char**) {
         if (tree) {
             box({0, tabY, W * 3 / 5, H - tabY}, 24, 26, 34);
             box({6, tabY + 4, W * 3 / 5 - 12, bh - 8}, 50, 80, 140);
-            text("+ Thêm file từ máy", 16, tabY + size * 3 / 4);
+            text("+ Tạo file mới", 16, tabY + size * 3 / 4);
             for (int i = 0; i < (int)files.size(); ++i)
                 text((files[i] == cur ? "> " : "  ") + files[i], 10, tabY + (i + 1) * bh + size * 3 / 4);
         }
