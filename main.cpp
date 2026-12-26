@@ -9,6 +9,13 @@
 #endif
 #include <string>
 #include <vector>
+#include <algorithm>
+#include <cstdio>
+#include <dirent.h>
+#include <sys/stat.h>
+#ifdef __ANDROID__
+#include <jni.h>
+#endif
 #if __has_include("lua.hpp")
 #include "lua.hpp"
 #define HAS_LUA 1
@@ -35,15 +42,21 @@ static int luaPrint(lua_State* L) {
     return 0;
 }
 static void luaHook(lua_State* L, lua_Debug*) { if (tooLong()) luaL_error(L, "Chay qua 5 giay"); }
+static std::string gDir;
 static void runLua(const std::string& code) {
     lua_State* L = luaL_newstate();
     luaL_openlibs(L);
+    lua_getglobal(L, "package");                      // require() file cùng thư mục
+    lua_pushstring(L, (gDir + "?.lua").c_str());
+    lua_setfield(L, -2, "path");
+    lua_pop(L, 1);
     lua_register(L, "print", luaPrint);
     lua_sethook(L, luaHook, LUA_MASKCOUNT, 10000);
     if (luaL_dostring(L, code.c_str()) != LUA_OK) add(std::string("Lỗi: ") + lua_tostring(L, -1));
     lua_close(L);
 }
 #else
+static std::string gDir;
 static void runLua(const std::string&) { add("Bản này chưa có Lua (build bằng GitHub Actions)."); }
 #endif
 
@@ -56,6 +69,15 @@ static JSValue jsPrint(JSContext* c, JSValueConst, int argc, JSValueConst* argv)
     add("\n");
     return JS_UNDEFINED;
 }
+static std::string readFile(const std::string& name);
+static JSValue jsLoad(JSContext* c, JSValueConst, int argc, JSValueConst* argv) {   // load("file.js")
+    const char* n = argc ? JS_ToCString(c, argv[0]) : nullptr;
+    if (!n) return JS_UNDEFINED;
+    const std::string src = readFile(n);
+    JSValue r = JS_Eval(c, src.c_str(), src.size(), n, JS_EVAL_TYPE_GLOBAL);
+    JS_FreeCString(c, n);
+    return r;
+}
 static int jsStop(JSRuntime*, void*) { return tooLong(); }
 static void runJs(const std::string& code) {
     JSRuntime* rt = JS_NewRuntime();
@@ -66,6 +88,7 @@ static void runJs(const std::string& code) {
     JS_SetPropertyStr(c, con, "log", JS_NewCFunction(c, jsPrint, "log", 1));
     JS_SetPropertyStr(c, g, "console", con);
     JS_SetPropertyStr(c, g, "print", JS_NewCFunction(c, jsPrint, "print", 1));
+    JS_SetPropertyStr(c, g, "load", JS_NewCFunction(c, jsLoad, "load", 1));
     JS_FreeValue(c, g);
     JSValue r = JS_Eval(c, code.c_str(), code.size(), "code.js", JS_EVAL_TYPE_GLOBAL);
     if (JS_IsException(r)) {
@@ -113,6 +136,77 @@ static void area(const std::string& s, SDL_Rect r, bool tail) {
     for (int i = first; i < (int)lines.size() && i - first < rows; ++i) text(lines[i], r.x + 10, r.y + 8 + (i - first) * ch);
 }
 
+static std::string readFile(const std::string& name) {
+    std::string s;
+    if (FILE* f = fopen((gDir + name).c_str(), "rb")) {
+        char b[4096];
+        size_t n;
+        while ((n = fread(b, 1, sizeof b, f)) > 0) s.append(b, n);
+        fclose(f);
+    }
+    return s;
+}
+static void writeFile(const std::string& name, const std::string& s) {
+    if (FILE* f = fopen((gDir + name).c_str(), "wb")) { fwrite(s.data(), 1, s.size(), f); fclose(f); }
+}
+static std::vector<std::string> listFiles() {
+    std::vector<std::string> v;
+    if (DIR* d = opendir(gDir.c_str())) {
+        while (dirent* e = readdir(d))
+            if (e->d_name[0] != '.' && std::string(e->d_name) != "__pycache__") v.push_back(e->d_name);
+        closedir(d);
+    }
+    std::sort(v.begin(), v.end());
+    return v;
+}
+static std::string ext(const std::string& n) {
+    const size_t p = n.rfind('.');
+    return p == std::string::npos ? "" : n.substr(p);
+}
+
+// ===== Python (Chaquopy, gọi qua lớp Java PyRun) =====
+#ifdef __ANDROID__
+static jclass pyClass(JNIEnv* env) {
+    static jclass cls = nullptr;
+    if (!cls) {
+        jobject act = (jobject)SDL_AndroidGetActivity();
+        jmethodID getCl = env->GetMethodID(env->GetObjectClass(act), "getClassLoader", "()Ljava/lang/ClassLoader;");
+        jobject cl = env->CallObjectMethod(act, getCl);
+        jmethodID load = env->GetMethodID(env->GetObjectClass(cl), "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;");
+        jstring name = env->NewStringUTF("org.libsdl.app.PyRun");
+        cls = (jclass)env->NewGlobalRef(env->CallObjectMethod(cl, load, name));
+        env->DeleteLocalRef(name);
+        env->DeleteLocalRef(cl);
+        env->DeleteLocalRef(act);
+    }
+    return cls;
+}
+static std::string py(const char* fn, const std::string& a = "", const std::string& b = "") {
+    JNIEnv* env = (JNIEnv*)SDL_AndroidGetJNIEnv();
+    env->PushLocalFrame(16);
+    jclass c = pyClass(env);
+    jmethodID m = env->GetStaticMethodID(c, "call", "(Ljava/lang/String;[B[B)[B");
+    auto bytes = [&](const std::string& s) {
+        jbyteArray r = env->NewByteArray((jsize)s.size());
+        env->SetByteArrayRegion(r, 0, (jsize)s.size(), (const jbyte*)s.data());
+        return r;
+    };
+    jbyteArray res = (jbyteArray)env->CallStaticObjectMethod(c, m, env->NewStringUTF(fn), bytes(a), bytes(b));
+    std::string out;
+    if (env->ExceptionCheck()) { env->ExceptionDescribe(); env->ExceptionClear(); out = "Lỗi Python"; }
+    else if (res) {
+        out.resize(env->GetArrayLength(res));
+        if (!out.empty()) env->GetByteArrayRegion(res, 0, (jsize)out.size(), (jbyte*)&out[0]);
+    }
+    env->PopLocalFrame(nullptr);
+    return out;
+}
+#else
+static std::string py(const char* fn, const std::string& = "", const std::string& = "") {
+    return std::string(fn) == "start" ? "Python chỉ chạy trong APK build bằng Actions.\n" : "";
+}
+#endif
+
 int main(int, char**) {
     SDL_Init(SDL_INIT_VIDEO);
     TTF_Init();
@@ -120,55 +214,220 @@ int main(int, char**) {
     ren = SDL_CreateRenderer(win, -1, 0);
     int W, H;
     SDL_GetRendererOutputSize(ren, &W, &H);
-    const int size = SDL_min(W, H) / 26;
+    const int size = SDL_min(W, H) / 28;
     font = TTF_OpenFont("/system/fonts/DroidSansMono.ttf", size);
     if (!font) font = TTF_OpenFont("/system/fonts/Roboto-Regular.ttf", size);
     if (!font) return 1;
-    std::string code[2] = {"print(\"Xin chao\")", "console.log(\"Xin chao\")"};
-    int lang = 0;
-    const int bh = size * 3, top = size * 2;
+#ifdef __ANDROID__
+    gDir = std::string(SDL_AndroidGetInternalStoragePath()) + "/";
+#else
+    char* p = SDL_GetPrefPath("tui", "coderun");
+    gDir = p ? p : "";
+    SDL_free(p);
+#endif
+    gDir += "code/";
+    mkdir(gDir.c_str(), 0700);
+    if (listFiles().empty()) {
+        writeFile("main.py", "from data import tra_loi\n\nprint(\"Chao! Go 'thoat' de nghi.\")\nwhile True:\n    hoi = input(\"Ban: \").lower()\n    if hoi == \"thoat\":\n        break\n    print(\"Bot:\", next((v for k, v in tra_loi.items() if k in hoi), \"Chua hieu.\"))\n");
+        writeFile("data.py", "tra_loi = {\"chao\": \"Chao ban!\", \"ten\": \"Minh la Bot.\"}\n");
+        writeFile("main.lua", "print(\"Xin chao\")\n");
+        writeFile("main.js", "console.log(\"Xin chao\")\n");
+    }
+    std::vector<std::string> files = listFiles(), tabs{"main.py"};
+    std::string cur = "main.py", code = readFile(cur), typed;
+    bool tree = false, naming = false, running = false, run = true;
+    bool ask = false, browse = false, serving = false;
+    std::string addr, bdir = "/storage/emulated/0/";
+    std::vector<std::pair<bool, std::string>> ents;          // (là thư mục, tên)
+    int page = 0;
+    const int bh = size * 5 / 2, top = size * 2, tabY = top + bh + 6, bodyY = tabY + bh + 6;
+    auto open = [&](const std::string& n) {
+        if (!cur.empty()) writeFile(cur, code);
+        cur = n;
+        code = readFile(n);
+        if (std::find(tabs.begin(), tabs.end(), n) == tabs.end()) tabs.push_back(n);
+        if (tabs.size() > 3) tabs.erase(tabs.begin());
+        tree = false;
+    };
+    auto scan = [&]() {
+        ents.clear();
+        page = 0;
+        if (DIR* d = opendir(bdir.c_str())) {
+            while (dirent* x = readdir(d)) {
+                if (x->d_name[0] == '.') continue;
+                struct stat st {};
+                if (stat((bdir + x->d_name).c_str(), &st) == 0) ents.push_back({S_ISDIR(st.st_mode), x->d_name});
+            }
+            closedir(d);
+        }
+        std::sort(ents.begin(), ents.end(), [](const auto& a, const auto& b) { return a.first != b.first ? a.first : a.second < b.second; });
+    };
+    auto importFile = [&](const std::string& n) {
+        FILE* f = fopen((bdir + n).c_str(), "rb");
+        if (!f) { gOut = "Không đọc được " + n; return; }
+        std::string data;
+        char b[4096];
+        size_t k;
+        while ((k = fread(b, 1, sizeof b, f)) > 0 && data.size() <= 2000000) data.append(b, k);
+        fclose(f);
+        if (data.size() > 2000000) { gOut = "File lớn quá 2 MB"; return; }
+        if (n == cur) code = data;
+        writeFile(n, data);
+        files = listFiles();
+        gOut = "Đã thêm " + n;
+    };
     SDL_StartTextInput();
-    bool run = true;
     SDL_Event e;
-    while (run && SDL_WaitEvent(&e)) {
-        if (e.type == SDL_QUIT) run = false;
-        else if (e.type == SDL_TEXTINPUT) code[lang] += e.text.text;
+    while (run) {
+        const bool got = SDL_WaitEventTimeout(&e, 100) == 1;
+        if (running) {
+            add(py("poll"));
+            if (py("running") != "1") { add(py("poll")); add("\n[Xong]"); running = false; }
+            if (gOut.size() > 12000) gOut.erase(0, gOut.size() - 8000);
+        }
+        if (ask && py("hasPerm") == "1") { ask = false; browse = true; scan(); }
+        const int shown = SDL_max(1, (H - top) / bh - 3);     // số file mỗi trang
+        std::string& target = (naming || running) ? typed : code;
+        if (!got) {}
+        else if (e.type == SDL_QUIT) run = false;
+        else if (e.type == SDL_APP_WILLENTERBACKGROUND) writeFile(cur, code);
+        else if (e.type == SDL_TEXTINPUT) { if (!cur.empty() || naming || running) target += e.text.text; }
         else if (e.type == SDL_KEYDOWN) {
-            std::string& s = code[lang];
-            if (e.key.keysym.sym == SDLK_RETURN) s += '\n';
+            if (e.key.keysym.sym == SDLK_RETURN) {
+                if (naming) {
+                    bool ok = !typed.empty() && typed[0] != '.' && typed.find('/') == std::string::npos;
+                    if (ok) {
+                        if (std::find(files.begin(), files.end(), typed) == files.end()) writeFile(typed, "");
+                        files = listFiles();
+                        open(typed);
+                    }
+                    naming = false;
+                    typed.clear();
+                } else if (running) { add(typed + "\n"); py("send", typed); typed.clear(); }
+                else target += '\n';
+            }
             if (e.key.keysym.sym == SDLK_BACKSPACE) {
-                while (!s.empty() && (s.back() & 0xC0) == 0x80) s.pop_back();
-                if (!s.empty()) s.pop_back();
+                while (!target.empty() && (target.back() & 0xC0) == 0x80) target.pop_back();
+                if (!target.empty()) target.pop_back();
             }
         } else if (e.type == SDL_MOUSEBUTTONDOWN) {
-            if (e.button.y >= top && e.button.y < top + bh) {
-                const int b = e.button.x * 4 / W;
-                if (b == 0) lang = 1 - lang;
-                if (b == 1) {
-                    gOut.clear(); gStart = SDL_GetTicks();
-                    lang == 0 ? runLua(code[0]) : runJs(code[1]);
-                    if (gOut.empty()) gOut = "(không in gì)";
-                    SDL_StopTextInput();                 // ẩn bàn phím để xem kết quả
+            const int x = e.button.x, y = e.button.y;
+            if (ask) {
+                if (y >= H / 2 && y < H / 2 + bh) {
+                    if (x < W / 2) py("askPerm");
+                    else ask = false;
                 }
-                if (b == 2) {
+            } else if (browse) {
+                const int row = y < top ? -1 : (y - top) / bh;
+                if (row == 0) browse = false;
+                else if (row == 1 && bdir != "/storage/emulated/0/") {
+                    bdir.erase(bdir.rfind('/', bdir.size() - 2) + 1);
+                    scan();
+                } else if (row == 2) page = (page + 1) * shown < (int)ents.size() ? page + 1 : 0;
+                else if (row >= 3 && row - 3 < shown) {
+                    const int i = page * shown + row - 3;
+                    if (i < (int)ents.size()) {
+                        if (ents[i].first) { bdir += ents[i].second + "/"; scan(); }
+                        else { importFile(ents[i].second); browse = false; }
+                    }
+                }
+            } else if (y >= top && y < top + bh) {
+                const int b = x * 5 / W;
+                if (b == 0) { tree = !tree; if (tree) SDL_StopTextInput(); }
+                if (b == 1) { naming = true; tree = false; typed.clear(); SDL_StartTextInput(); }
+                if (b == 2 && (running || serving)) {
+                    py("stop");
+                    py("unserve");
+                    serving = false;
+                    gOut += "\n[Đã tắt server]";
+                } else if (b == 2 && !cur.empty()) {          // BUILD
+                    writeFile(cur, code);
+                    gOut.clear();
+                    typed.clear();
+                    gStart = SDL_GetTicks();
+                    addr = py("serve", gDir);
+                    serving = addr.rfind("http", 0) == 0;
+                    if (!serving) add(addr + "\n");
+                    if (ext(cur) == ".py") { add(py("start", gDir, cur)); running = serving; if (running) SDL_StartTextInput(); }
+                    else {
+                        if (ext(cur) == ".lua") runLua(code);
+                        else if (ext(cur) == ".js") runJs(code);
+                        SDL_StopTextInput();
+                    }
+                }
+                if (b == 3 && !cur.empty()) {
                     char* c = SDL_GetClipboardText();
-                    if (c) { code[lang] += c; SDL_free(c); }
+                    if (c) { code += c; SDL_free(c); }
                 }
-                if (b == 3) code[lang].clear();
-            } else SDL_StartTextInput();
+                if (b == 4 && !cur.empty() && !running) {           // xóa file đang mở (bấm 2 lần)
+                    static Uint32 last = 0;
+                    if (SDL_GetTicks() - last < 1500) {
+                        remove((gDir + cur).c_str());
+                        tabs.erase(std::remove(tabs.begin(), tabs.end(), cur), tabs.end());
+                        files = listFiles();
+                        cur.clear();
+                        code.clear();
+                        if (!files.empty()) open(files[0]);
+                    } else gOut = "Bấm Xóa lần nữa để xóa " + cur;
+                    last = SDL_GetTicks();
+                }
+            } else if (tree && x < W * 3 / 5 && y >= tabY) {
+                const int i = (y - tabY) / bh - 1;            // dòng đầu là nút thêm file
+                if (i < 0 && !running) {
+                    tree = false;
+                    SDL_StopTextInput();
+                    if (py("hasPerm") == "1") { browse = true; scan(); }
+                    else ask = true;
+                } else if (i >= 0 && i < (int)files.size() && !running) open(files[i]);
+            } else if (y >= tabY && y < tabY + bh && !tabs.empty()) {
+                const int i = x * 3 / W;
+                if (i < (int)tabs.size() && !running) open(tabs[i]);
+            } else { tree = false; SDL_StartTextInput(); }
         }
         SDL_SetRenderDrawColor(ren, 16, 16, 18, 255);
         SDL_RenderClear(ren);
-        const char* name[4] = {lang == 0 ? "Lua" : "JS", "Chạy", "Dán", "Xóa"};
-        for (int i = 0; i < 4; ++i) {
-            box({i * W / 4 + 4, top, W / 4 - 8, bh}, 50, 80, 140);
-            text(name[i], i * W / 4 + size, top + size);
+        const char* name[5] = {"Cây", "+File", running || serving ? "Dừng" : "Build", "Dán", "Xóa"};
+        for (int i = 0; i < 5; ++i) {
+            box({i * W / 5 + 3, top, W / 5 - 6, bh}, 50, 80, 140);
+            text(name[i], i * W / 5 + size / 2 + 6, top + size * 3 / 4);
         }
-        const int y = top + bh + 10, h = (H - y) / 2;
-        area(code[lang] + "_", {0, y, W, h - 10}, true);
-        area(gOut, {0, y + h, W, h}, false);
+        for (int i = 0; i < (int)tabs.size(); ++i) {
+            box({i * W / 3 + 2, tabY, W / 3 - 4, bh}, tabs[i] == cur ? 70 : 34, tabs[i] == cur ? 74 : 36, tabs[i] == cur ? 90 : 44);
+            text(tabs[i].substr(0, 12), i * W / 3 + 12, tabY + size * 3 / 4);
+        }
+        const int h = (H - bodyY) / 2;
+        area(naming ? "Tên file mới (vd: bot.py), bấm Enter:\n" + typed + "_" : code + (running ? "" : "_"), {0, bodyY, W, h - 8}, true);
+        area((serving ? "Địa chỉ: " + addr + "\n" : "") + gOut + (running ? typed + "_" : ""), {0, bodyY + h, W, h}, true);
+        if (tree) {
+            box({0, tabY, W * 3 / 5, H - tabY}, 24, 26, 34);
+            box({6, tabY + 4, W * 3 / 5 - 12, bh - 8}, 50, 80, 140);
+            text("+ Thêm file từ máy", 16, tabY + size * 3 / 4);
+            for (int i = 0; i < (int)files.size(); ++i)
+                text((files[i] == cur ? "> " : "  ") + files[i], 10, tabY + (i + 1) * bh + size * 3 / 4);
+        }
+        if (browse) {
+            box({0, 0, W, H}, 20, 22, 30);
+            text(bdir.substr(bdir.size() > 30 ? bdir.size() - 30 : 0), 10, size / 2);
+            const char* head3[3] = {"[ Đóng ]", "[ Lên 1 cấp ]", "[ Trang sau ]"};
+            for (int i = 0; i < 3; ++i) text(head3[i], 16, top + i * bh + size * 3 / 4);
+            for (int i = 0; i < shown && page * shown + i < (int)ents.size(); ++i) {
+                const auto& it = ents[page * shown + i];
+                text((it.first ? "> " : "  ") + it.second + (it.first ? "/" : ""), 16, top + (i + 3) * bh + size * 3 / 4);
+            }
+        }
+        if (ask) {
+            box({W / 20, H / 2 - size * 7, W * 9 / 10, size * 7 + bh + 12}, 40, 44, 58);
+            text("Cần quyền đọc file", W / 10, H / 2 - size * 6);
+            text("để nhập file từ máy.", W / 10, H / 2 - size * 4);
+            text("Hiện tại: CHƯA có quyền", W / 10, H / 2 - size * 2);
+            box({W / 10, H / 2, W * 2 / 5 - 8, bh}, 40, 140, 90);
+            box({W / 2 + 8, H / 2, W * 2 / 5 - 8, bh}, 90, 60, 60);
+            text("Cấp quyền", W / 10 + 12, H / 2 + size * 3 / 4);
+            text("Để sau", W / 2 + 20, H / 2 + size * 3 / 4);
+        }
         SDL_RenderPresent(ren);
     }
+    writeFile(cur, code);
     TTF_CloseFont(font);
     TTF_Quit();
     SDL_Quit();
