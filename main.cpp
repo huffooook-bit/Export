@@ -1,5 +1,12 @@
+#ifdef __has_include
+#if __has_include(<SDL2/SDL.h>)
 #include <SDL2/SDL.h>
 #include <SDL2/SDL_ttf.h>
+#else
+#include <SDL.h>
+#include <SDL_ttf.h>
+#endif
+#endif
 #include <string>
 #include <vector>
 #if __has_include("lua.hpp")
