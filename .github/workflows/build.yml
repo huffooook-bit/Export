@@ -9,6 +9,9 @@ jobs:
         with:
           distribution: temurin
           java-version: 17
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
       - name: Tai SDL, Lua, QuickJS
         run: |
           git clone --depth 1 -b release-2.30.9 https://github.com/libsdl-org/SDL.git
@@ -37,10 +40,144 @@ jobs:
           LOCAL_LDLIBS := -llog -lm
           include $(BUILD_SHARED_LIBRARY)
           MK
-          echo "APP_ABI := arm64-v8a armeabi-v7a" > $J/Application.mk
+          echo "APP_ABI := arm64-v8a" > $J/Application.mk
           echo "APP_STL := c++_shared" >> $J/Application.mk
           sed -i 's/android-19/android-24/; s/minSdkVersion 19/minSdkVersion 24/' app-build/app/build.gradle
           sed -i 's/>Game</>CodeRun</' app-build/app/src/main/res/values/strings.xml
+          sed -i "/com.android.tools.build:gradle/a\        classpath 'com.chaquo.python:gradle:15.0.1'" app-build/build.gradle
+          sed -i "/apply plugin: 'com.android.application'/a\    apply plugin: 'com.chaquo.python'" app-build/app/build.gradle
+          cat >> app-build/app/build.gradle <<'GR'
+          android { defaultConfig { ndk { abiFilters 'arm64-v8a' } } }
+          chaquopy { defaultConfig { version = "3.11" } }
+          GR
+          P=app-build/app/src/main
+          mkdir -p $P/python $P/java/org/libsdl/app
+          cat > $P/java/org/libsdl/app/PyRun.java <<'JV'
+          package org.libsdl.app;
+          import com.chaquo.python.Python;
+          import com.chaquo.python.android.AndroidPlatform;
+          public class PyRun {
+              public static byte[] call(String fn, byte[] a, byte[] b) throws Exception {
+                  if (fn.equals("hasPerm") || fn.equals("askPerm")) return perm(fn.equals("askPerm")).getBytes("UTF-8");
+                if (!Python.isStarted()) Python.start(new AndroidPlatform(SDL.getContext()));
+                  String r = Python.getInstance().getModule("runner")
+                      .callAttr(fn, new String(a, "UTF-8"), new String(b, "UTF-8")).toString();
+                  return r.getBytes("UTF-8");
+              }
+              static String perm(boolean ask) {
+                  final android.app.Activity act = (android.app.Activity) SDL.getContext();
+                  boolean ok = android.os.Build.VERSION.SDK_INT >= 30
+                      ? android.os.Environment.isExternalStorageManager()
+                      : act.checkSelfPermission(android.Manifest.permission.READ_EXTERNAL_STORAGE) == 0;
+                  if (ask && !ok) act.runOnUiThread(new Runnable() { public void run() {
+                      if (android.os.Build.VERSION.SDK_INT >= 30)
+                          act.startActivity(new android.content.Intent(
+                              android.provider.Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                              android.net.Uri.parse("package:" + act.getPackageName())));
+                      else act.requestPermissions(new String[] { android.Manifest.permission.READ_EXTERNAL_STORAGE }, 7);
+                  }});
+                  return ok ? "1" : "0";
+              }
+          }
+          JV
+          cat > $P/python/runner.py <<'PY'
+          import builtins, os, queue, runpy, sys, threading, traceback
+          out, inp = queue.Queue(), queue.Queue()
+          stop_flag = threading.Event()
+          th = None
+
+          class W:
+              def write(self, s):
+                  if out.qsize() < 2000: out.put(s[:4000])
+                  return len(s)
+              def flush(self): pass
+
+          def ask(prompt=""):
+              print(prompt, end="")
+              v = inp.get()
+              if v is None: raise SystemExit
+              return v
+
+          def trace(frame, event, arg):
+              if stop_flag.is_set(): raise SystemExit
+              return trace
+
+          def work(folder, name):
+              sys.settrace(trace)
+              try:
+                  runpy.run_path(os.path.join(folder, name), run_name="__main__")
+              except SystemExit: pass
+              except BaseException: print(traceback.format_exc())
+              finally: sys.settrace(None)
+
+          def start(folder, name):
+              global th, inp
+              if th and th.is_alive(): return "Code cu chua dung han.\n"
+              sys.stdout = sys.stderr = W()
+              builtins.input = ask
+              sys.dont_write_bytecode = True
+              for k, m in list(sys.modules.items()):
+                  if (getattr(m, "__file__", None) or "").startswith(folder): del sys.modules[k]
+              if folder not in sys.path: sys.path.insert(0, folder)
+              os.chdir(folder)
+              stop_flag.clear()
+              inp = queue.Queue()
+              while not out.empty(): out.get()
+              th = threading.Thread(target=work, args=(folder, name), daemon=True)
+              th.start()
+              return ""
+
+          def poll(a, b):
+              s = []
+              while not out.empty() and len(s) < 500: s.append(out.get())
+              return "".join(s)
+
+          def send(line, b):
+              inp.put(line)
+              return ""
+
+          def stop(a, b):
+              stop_flag.set()
+              inp.put(None)
+              return ""
+
+          def running(a, b):
+              return "1" if th and th.is_alive() else "0"
+
+          web = None
+
+          def serve(folder, b):
+              global web
+              import functools, http.server, socket
+              class H(http.server.SimpleHTTPRequestHandler):
+                  def log_message(self, *a): pass
+              unserve("", "")
+              try:
+                  web = http.server.ThreadingHTTPServer(("0.0.0.0", 8080), functools.partial(H, directory=folder))
+              except OSError as e:
+                  return "Khong mo duoc cong 8080: " + str(e)
+              threading.Thread(target=web.serve_forever, daemon=True).start()
+              os.environ["PORT"] = "8000"
+              s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+              try:
+                  s.connect(("8.8.8.8", 53))
+                  ip = s.getsockname()[0]
+              except OSError:
+                  ip = "127.0.0.1"
+              s.close()
+              return "http://" + ip + ":8080"
+
+          def unserve(a, b):
+              global web
+              if web:
+                  web.shutdown()
+                  web.server_close()
+                  web = None
+              return ""
+          PY
+          M=$P/AndroidManifest.xml
+          sed -i '/<application/i\    <uses-permission android:name="android.permission.INTERNET" />\n    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" />\n    <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />' $M
+          sed -i 's/<application/<application android:requestLegacyExternalStorage="true" android:usesCleartextTraffic="true"/' $M
       - name: Build
         run: cd app-build && chmod +x gradlew && ./gradlew assembleDebug
       - uses: actions/upload-artifact@v4
