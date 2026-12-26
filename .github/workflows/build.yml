@@ -178,6 +178,14 @@ jobs:
           M=$P/AndroidManifest.xml
           sed -i '/<application/i\    <uses-permission android:name="android.permission.INTERNET" />\n    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" />\n    <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />' $M
           sed -i 's/<application/<application android:requestLegacyExternalStorage="true" android:usesCleartextTraffic="true"/' $M
+      - uses: actions/cache@v4          # giữ khóa ký để cài đè không mất dữ liệu
+        with:
+          path: ~/.android/debug.keystore
+          key: coderun-debug-keystore
+      - name: Tao khoa ky neu chua co
+        run: |
+          mkdir -p ~/.android
+          [ -f ~/.android/debug.keystore ] || keytool -genkeypair -keystore ~/.android/debug.keystore -storepass android -keypass android -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
       - name: Build
         run: cd app-build && chmod +x gradlew && ./gradlew assembleDebug
       - uses: actions/upload-artifact@v4
