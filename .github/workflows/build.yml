@@ -40,6 +40,7 @@ jobs:
           mkdir -p "$P/app/jni/src/include/SDL2"
           cp "$RUNNER_TEMP/SDL/include/"*.h "$P/app/jni/src/include/SDL2/"
           echo "APP_STL := c++_static" >> "$P/app/jni/Application.mk"
+          echo "APP_CPPFLAGS += -std=c++17" >> "$P/app/jni/Application.mk"
 
           # âm thanh
           mkdir -p "$P/app/src/main/assets"
